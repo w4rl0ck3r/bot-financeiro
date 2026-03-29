@@ -28,7 +28,9 @@ def add_rows(data: dict) -> list[dict]:
     Returns a list of row dicts for confirmation messages.
     """
     parcels = data["parcels"]
-    current = data["current_parcel"]  # which parcel this message refers to (1-indexed)
+    current_parcel = data[
+        "current_parcel"
+    ]  # which parcel this message refers to (1-indexed)
     base_date = data["base_date"]
     description = data["description"]
     amount = data["amount"]
@@ -40,17 +42,13 @@ def add_rows(data: dict) -> list[dict]:
     # parcel value = total amount / parcels
     parcel_amount = round(amount / parcels, 2) if parcels > 1 else amount
 
-    added_rows = []
+    inserted = []
 
-    for i in range(current, parcels + 1):
-        # shift date by (i - current) months
-        parcel_date = base_date + relativedelta(months=(i - current))
+    for i in range(current_parcel, parcels + 1):
 
+        parcel_date = base_date + relativedelta(months=(i - current_parcel))
         parc_label = f"{i}/{parcels}" if parcels > 1 else ""
-
-        # only the current parcel gets the transaction type;
-        # future ones stay empty until paid
-        t_type = transaction_type if i == current else ""
+        t_type = transaction_type if i == current_parcel else ""
 
         row = [
             _fmt_date(parcel_date),  # Date
@@ -64,7 +62,7 @@ def add_rows(data: dict) -> list[dict]:
             "",  # Status
         ]
         sheet.append_row(row, value_input_option="USER_ENTERED")
-        added_rows.append(
+        inserted.append(
             {
                 "date": _fmt_date(parcel_date),
                 "parc": parc_label or "—",
@@ -73,4 +71,4 @@ def add_rows(data: dict) -> list[dict]:
             }
         )
 
-    return added_rows
+    return inserted
