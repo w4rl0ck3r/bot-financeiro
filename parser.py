@@ -1,137 +1,206 @@
 import re
 from datetime import datetime
 
+from dateutil.relativedelta import relativedelta
+
+TRANSACTION_TYPES = {
+    "gastei": "Expense",
+    "comprei": "Expense",
+    "paguei": "Expense",
+    "recebi": "Income",
+    "investi": "Investiment",
+}
+
+ACCOUNTS = {"nubank", "inter"}
+
+CREDIT_KEYWORDS = {"crédito", "credito", "credit"}
+
+
+CATEGORY_MAP = {
+    "Streaming": ["netflix", "spotify", "disney", "prime", "hbo", "deezer"],
+    "Contas de Casa": [
+        "internet",
+        "luz",
+        "água",
+        "agua",
+        "aluguel",
+        "condomínio",
+        "condominio",
+        "seguro",
+        "conta",
+    ],
+    "Lazer": [
+        "cinema",
+        "teatro",
+        "show",
+        "viagem",
+        "bar",
+        "balada",
+        "lazer",
+        "jogo",
+        "steam",
+        "playstation",
+        "xbox",
+    ],
+    "Eletrônicos": ["celular", "notebook", "computador", "iphone", "fone", "tablet"],
+    "Investimentos": ["cdb", "tesouro", "fundo", "ação", "acao", "etf"],
+    "Alimentação": [
+        "mercado",
+        "ifood",
+        "restaurante",
+        "comida",
+        "lanche",
+        "supermercado",
+        "padaria",
+    ],
+    "Saúde": [
+        "farmácia",
+        "farmacia",
+        "médico",
+        "medico",
+        "dentista",
+        "psicólogo",
+        "psicologo",
+        "plano",
+        "remédio",
+        "remedio",
+    ],
+    "Transporte": [
+        "uber",
+        "99",
+        "gasolina",
+        "combustível",
+        "combustivel",
+        "ônibus",
+        "onibus",
+        "metrô",
+        "metro",
+        "passagem",
+    ],
+}
+
+
+def _detect_category(text: str) -> str:
+    lower = text.lower()
+    for category, keywords in CATEGORY_MAP.items():
+        if any(kw in lower for kw in keywords):
+            return category
+    return ""
+
+
+def _parse_amount(token: str) -> float:
+    token = token.replace(",", ".")
+    try:
+        return float(token)
+    except ValueError:
+        raise ValueError(f"Valor inválido: '{token}'. Use números como 150 ou 99,90.")
+
+
+def _parse_parcels(token: str) -> tuple[int, int]:
+    token = token.strip().lower()
+
+    match_x = re.fullmatch(r"(\d+)[xX×]", token)
+    if match_x:
+        total = int(match_x.group(1))
+        if total < 2:
+            raise ValueError("Parcelamento deve ter pelo menos 2x.")
+        return 1, total
+
+    match_slash = re.fullmatch(r"(\d+)/(\d+)", token)
+    if match_slash:
+        current = int(match_slash.group(1))
+        total = int(match_slash.group(2))
+        if current < 1 or current > total:
+            raise ValueError(
+                f"Parcela atual ({current}) inválida para total ({total})."
+            )
+        return current, total
+
+    raise ValueError(f"Formato de parcela inválido: '{token}. Use '3x ou '2/6'")
+
+
+def _parse_date(token: str) -> datetime:
+    parts = token.strip().split("/")
+    try:
+        if len(parts) == 2:
+            day, month = int(parts[0]), int(parts[1])
+            year = datetime.now().year
+        elif len(parts) == 3:
+            day, month, year = int(parts[0]), int(parts[1]), int(parts[2])
+            if year < 100:
+                year += 2000
+        else:
+            raise ValueError()
+        return datetime(year, month, day)
+    except (ValueError, IndexError):
+        raise ValueError(f"Data inválida: '{token}'. Use dd/mm ou dd/mm/aaaa.")
+
 
 def parse_message(text: str) -> dict:
-    original = text
     text = text.lower()
 
-    # ── amount ──────────────────────────────────────────────────────────────
-    match_amount = re.search(r"r?\$?\s*(\d+[.,]\d{2}|\d+)", text)
-    if not match_amount:
-        raise ValueError("Não encontrei um valor na mensagem.")
-    amount = float(match_amount.group(1).replace(",", "."))
+    manual_category = ""
+    cat_match = re.search(r"#(\S+)", text)
+    if cat_match:
+        manual_category = cat_match.group(1).capitalize()
+        text = text[: cat_match.start()].strip()
 
-    # ── parcels  (e.g. "3x", "em 6x", "6 vezes") ───────────────────────────
-    parcel_match = re.search(r"(\d+)\s*[xX×]|em\s+(\d+)\s*(?:vezes|parcelas?)", text)
-    if parcel_match:
-        parcels = int(parcel_match.group(1) or parcel_match.group(2))
-    else:
-        parcels = 1
+    segments = [s.strip() for s in text.split("/")]
+    first = segments[0]
+    extras = segments[1:]
+    tokens = first.split()
 
-    # ── current parcel index (e.g. "3/6") ───────────────────────────────────
-    index_match = re.search(r"(\d+)/(\d+)", text)
-    if index_match:
-        current_parcel = int(index_match.group(1))
-        parcels = int(index_match.group(2))
-    else:
-        current_parcel = 1
+    if not tokens:
+        raise ValueError("Mensagem vazia.")
 
-    # ── account ─────────────────────────────────────────────────────────────
-    if "nubank" in text or "nu " in text:
-        account = "Nubank"
-    else:
-        account = "INTER"
+    type_token = tokens[0].lower()
+    if type_token not in TRANSACTION_TYPES:
+        known = ", ".join(TRANSACTION_TYPES.keys())
+        raise ValueError(f"Tipo desconhecido: '{tokens[0]}'. Use: {known}.")
+    transaction_type = TRANSACTION_TYPES[type_token]
 
-    # ── is credit ───────────────────────────────────────────────────────────
-    is_credit = (
-        "💳 Credit Card"
-        if ("credito" in text or "crédito" in text or "credit" in text)
-        else ""
-    )
+    if len(tokens) < 2:
+        raise ValueError("Informe o valor após o tipo. Ex: gastei 50 uber")
 
-    # ── transaction type ────────────────────────────────────────────────────
-    if any(w in text for w in ("gastei", "comprei", "paguei", "gasto")):
-        transaction_type = "Expense"
-    elif any(w in text for w in ("recebi", "salário", "salario", "entrada", "renda")):
-        transaction_type = "Income"
-    elif any(
-        w in text for w in ("investi", "investimento", "investir", "cdb", "tesouro")
-    ):
-        transaction_type = "Investiment"
-    else:
-        transaction_type = "Expense"  # default
+    amount = _parse_amount((tokens[1]))
 
-    # ── category (simple keyword map — expand as needed) ────────────────────
-    category_map = {
-        "Streaming": ["netflix", "spotify", "disney", "prime", "hbo", "streaming"],
-        "Contas de Casa": [
-            "internet",
-            "luz",
-            "água",
-            "agua",
-            "aluguel",
-            "condomínio",
-            "condominio",
-            "seguro",
-        ],
-        "Lazer": ["lazer", "viagem", "cinema", "restaurante", "bar", "jogo"],
-        "Eletrônicos": ["celular", "notebook", "computador", "iphone", "eletronico"],
-        "Investimentos": ["cdb", "tesouro", "investi", "investimento"],
-        "Alimentação": ["mercado", "ifood", "comida", "aliment", "supermercado"],
-        "Saúde": [
-            "farmácia",
-            "farmacia",
-            "médico",
-            "medico",
-            "saúde",
-            "saude",
-            "plano",
-        ],
-        "Transporte": [
-            "uber",
-            "99",
-            "gasolina",
-            "combustível",
-            "combustivel",
-            "ônibus",
-            "onibus",
-        ],
-    }
-    category = ""
-    for cat, keywords in category_map.items():
-        if any(kw in text for kw in keywords):
-            category = cat
-            break
+    description = " ".join(tokens[2:]).strip()
+    if not description:
+        raise ValueError("Informe uma descrição. Ex: gastei 50 uber")
 
-    # ── description (strip known command words & numbers) ───────────────────
-    description = original  # preserve original casing
-    for noise in [
-        "gastei",
-        "comprei",
-        "paguei",
-        "recebi",
-        "investi",
-        "nubank",
-        "inter",
-        "crédito",
-        "credito",
-        "credit",
-        "no ",
-        "na ",
-        "em ",
-        "de ",
-        "do ",
-        "da ",
-    ]:
-        description = re.sub(noise, "", description, flags=re.IGNORECASE)
-    # remove amount and parcel patterns
-    description = re.sub(r"r?\$?\s*\d+[.,]\d{2}", "", description, flags=re.IGNORECASE)
-    description = re.sub(r"\d+\s*[xX×]", "", description)
-    description = re.sub(r"\d+/\d+", "", description)
-    description = re.sub(r"\s{2,}", " ", description).strip(" ,.")
+    account = "INTER"  # default
+    is_credit = ""
+    parcels = 1
+    current_parcel = 1
+    base_date = datetime.now()
 
-    # ── date ────────────────────────────────────────────────────────────────
-    date_match = re.search(r"(\d{1,2})[/\-](\d{1,2})(?:[/\-](\d{2,4}))?", text)
-    if date_match:
-        day = int(date_match.group(1))
-        month = int(date_match.group(2))
-        year = int(date_match.group(3)) if date_match.group(3) else datetime.now().year
-        if year < 100:
-            year += 2000
-        base_date = datetime(year, month, day)
-    else:
-        base_date = datetime.now()
+    for seg in extras:
+        seg_lower = seg.lower()
+
+        if seg_lower in ACCOUNTS:
+            account = seg.upper() if seg_lower == "inter" else "Nubank"
+
+        elif seg_lower in CREDIT_KEYWORDS:
+            is_credit = "💳 Credit Card"
+
+        elif re.fullmatch(r"\d+[xX×]", seg_lower):
+            current_parcel, parcels = _parse_parcels(seg)
+
+        elif re.fullmatch(r"\d+[xX×]", seg_lower):
+            parts = seg_lower.split("/")
+            left, right = int(parts[0]), int(parts[1])
+
+            if left <= 31 and right <= 12 and left > right:
+                base_date = _parse_date(seg)
+            elif right > 12:
+                current_parcel, parcels = _parse_parcels(seg)
+            else:
+                raise ValueError(
+                    f"Segmento não reconhecido: '{seg}'.\n"
+                    f"Esperado: conta (inter/nubank), crédito, parcelas (3x ou 2/6) ou data (dd/mm ou dd/mm/aaaa)."
+                )
+
+    category = manual_category or _detect_category(description)
 
     return {
         "description": description,
